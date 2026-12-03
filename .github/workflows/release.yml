@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'VERSION'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish macOS Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read and validate VERSION
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f VERSION ]]; then
+            echo "::error::VERSION file not found at repository root."
+            exit 1
+          fi
+
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid semantic version in VERSION: '$VERSION'"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "$VERSION" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null || gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Tag or release ${TAG} already exists; skipping release creation."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Preparing new release ${TAG}."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Swift tests
+        if: steps.version.outputs.should_release == 'true'
+        run: swift test
+
+      - name: Build universal Darken.app (arm64 + x86_64)
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          ./scripts/build_app.sh --universal
+          codesign --verify --deep --strict --verbose=2 build/Darken.app
+          plutil -lint build/Darken.app/Contents/Info.plist
+          lipo -info build/Darken.app/Contents/MacOS/Darken
+
+      - name: Package .dmg, .zip, and checksums
+        if: steps.version.outputs.should_release == 'true'
+        run: ./scripts/package_release.sh
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## Darken ${TAG}
+
+          Universal macOS binary (**Apple Silicon** & **Intel**, macOS 13+).
+
+          ### Installation
+          1. Download **Darken-${TAG}-macos-universal.dmg** (or **.zip**) below.
+          2. Drag **Darken.app** into **Applications**.
+          3. Because this open-source build is ad-hoc signed without a paid Apple Developer ID, clear the macOS quarantine attribute once before opening:
+             \`\`\`bash
+             xattr -cr /Applications/Darken.app
+             \`\`\`
+          4. Launch **Darken** — look for the sun icon in your top menu bar.
+          EOF
+
+          GENERATED_NOTES="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            --jq '.body' 2>/dev/null || true)"
+          if [[ -n "$GENERATED_NOTES" ]]; then
+            printf '\n%s\n' "$GENERATED_NOTES" >> "$NOTES_FILE"
+          fi
+
+          RELEASE_ARGS=(
+            "$TAG"
+            --target "$GITHUB_SHA"
+            --title "Darken ${TAG}"
+            --notes-file "$NOTES_FILE"
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}" \
+            "dist/Darken-${TAG}-macos-universal.dmg" \
+            "dist/Darken-${TAG}-macos-universal.zip" \
+            "dist/SHA256SUMS.txt"
