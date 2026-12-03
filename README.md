@@ -174,6 +174,10 @@ python3 scripts/generate_blue_noise.py
 swift scripts/generate_icon.swift path/to/source.png assets/logo.png assets/AppIcon.icns
 ```
 
+## AI Disclosure
+
+This project — including the Swift codebase, unit tests, blue-noise generator script, app icon artwork, GitHub Actions workflows, and documentation — was written and generated with the assistance of AI (Google Antigravity / Gemini), guided, reviewed, and tested on hardware by the repository author.
+
 ## License
 
 Released under the [MIT License](LICENSE).
